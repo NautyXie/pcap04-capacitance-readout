@@ -4,6 +4,9 @@ Versions refer to the STM32 firmware; the host tools track it.
 
 ## Unreleased (host tools only)
 
+- Use the active internal reference calibration for pF conversion across all
+  three floating pairs. Fall back to ratios when the reference is external
+  or the active setting has no calibration, and label estimated pF in the GUI.
 - Fix: `pcap.py log` included the first, unsettled conversion in its summary
   statistics. One such sample inflated the reported sd from ~40 ppm to
   ~2500 ppm, and since `drift` was simply the last value minus the first, it

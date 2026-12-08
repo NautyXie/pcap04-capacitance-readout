@@ -74,7 +74,10 @@ class SimDevice(RegisterAccess):
         self._mode = "f"
         self.refsel, self.avrg, self.conv = 31, 32, 2000
         self.comp_int, self.comp_ext, self.ports = True, True, 0x3F
-        self.cal = Calibration.load(self.CAL_PATH) or Calibration.load()
+        self.cal = Calibration.load(self.CAL_PATH)
+        self._model_calibration = Calibration(
+            {code: self._cref(code) for code in range(32)}, note="Simulator model"
+        )
         self._t0 = time.time()
         self._board_ms = random.randint(1000, 500000)
         self._last_raw = None
@@ -101,6 +104,17 @@ class SimDevice(RegisterAccess):
         k = max(1, int(math.ceil(busy / trig)))
         return k * trig
 
+    @property
+    def active_calibration(self):
+        if not (self.powered and self.loaded and FIELDS["RUNBIT"].get(self._regs)
+                and FIELDS["C_REF_INT"].get(self._regs)):
+            return None
+        cal = self.cal
+        if cal is None or cal.cref_pf(self.refsel) is None:
+            cal = self._model_calibration
+        cal.refsel = self.refsel
+        return cal
+
     def _sample(self):
         cref = self._cref()
         raws = [0] * 8
@@ -116,7 +130,7 @@ class SimDevice(RegisterAccess):
         raws[7] = int(0.223 * Q527)
         s0 = 0x09 | (0x02 if random.random() < 0.2 else 0)
         self._board_ms += int(self._period() * 1000)
-        return Sample(self._board_ms, raws, (s0, 0x80, 0x00), self.cal, self._mode)
+        return Sample(self._board_ms, raws, (s0, 0x80, 0x00), self.active_calibration, self._mode)
 
     # -- interface -----------------------------------------------------------
     def close(self):
@@ -182,7 +196,12 @@ class SimDevice(RegisterAccess):
             return self.load(m)
         time.sleep(0.08)
         self._mode = m[:1]
+        self.refsel = 31
+        self.comp_int = True
         self.comp_ext = self._mode == "f"
+        self.ports = 0x3F
+        FIELDS["C_REF_INT"].put(self._regs, 1)
+        FIELDS["DISCHARGE_TIME"].put(self._regs, 8)
         return "  mode = %s" % ("FLOATING (3 pairs -> RES0..RES2)" if self._mode == "f"
                                  else "GROUNDED (6 electrodes -> RES0..RES5)")
 
@@ -226,17 +245,19 @@ class SimDevice(RegisterAccess):
 
     def params(self):
         time.sleep(0.05)
+        running = self.powered and self.loaded and bool(FIELDS["RUNBIT"].get(self._regs))
+        ref_internal = self.powered and self.loaded and bool(FIELDS["C_REF_INT"].get(self._regs))
         raw = ("  firmware in PCAP04 SRAM : %s\n  mode                    : %s\n"
-               "  C_REF_INT               : 1   C_REF_SEL = %d\n"
+               "  C_REF_INT               : %d   C_REF_SEL = %d\n"
                "  C_COMP_INT / C_COMP_EXT : %d / %d\n  C_PORT_EN               : 0x%02X\n"
                "  C_AVRG                  : %d\n  CONV_TIME               : %d  -> nominal %.3f Hz\n"
                "  WD_DIS                  : 0x5A (watchdog off)\n  RUNBIT (cfg 0x2F)       : 0x%02X"
-               % ("loaded" if self.loaded else "NOT loaded - run 'load'",
-                  "FLOATING" if self._mode == "f" else "GROUNDED", self.refsel,
+               % ("loaded" if running else "NOT loaded - run 'load'",
+                  "FLOATING" if self._mode == "f" else "GROUNDED", ref_internal, self.refsel,
                   self.comp_int, self.comp_ext, self.ports, self.avrg, self.conv,
-                  F_OLF_HZ / (2 * max(1,self.conv)), 1 if self.loaded else 0))
-        return {"raw": raw, "loaded": self.loaded, "mode": "FLOATING" if self._mode == "f" else "GROUNDED",
-                "refsel": self.refsel, "avrg": self.avrg, "conv_time": self.conv,
+                  F_OLF_HZ / (2 * max(1,self.conv)), running))
+        return {"raw": raw, "loaded": running, "mode": "FLOATING" if self._mode == "f" else "GROUNDED",
+                "ref_internal": ref_internal, "refsel": self.refsel, "avrg": self.avrg, "conv_time": self.conv,
                 "port_en": self.ports, "comp_int": self.comp_int, "comp_ext": self.comp_ext,
                 "watchdog_off": True}
 
@@ -278,6 +299,8 @@ class SimDevice(RegisterAccess):
     def calibrate(self, known_pf, channel=2, refsel=None, n=16, sweep=False, measure_stray=True):
         self._ensure_loaded()
         cal = self.cal or Calibration()
+        if not FIELDS["C_REF_INT"].get(self._regs):
+            raise PCapError("Cref calibration requires the internal reference")
         codes = list(range(1, 32)) if sweep else [refsel if refsel is not None else self.refsel]
         for code in codes:
             self.set_refsel(code)
@@ -291,6 +314,7 @@ class SimDevice(RegisterAccess):
             cal.stray[int(channel)] = known_pf * (off / on - 1.0)
         cal.refsel = int(codes[-1]); self.refsel = cal.refsel
         cal.note = "SIM: channel %d against %.4f pF" % (channel, known_pf)
+        cal.estimated = False
         self.cal = cal
         return cal
 
@@ -390,7 +414,7 @@ class StripChart(tk.Canvas):
         self.window_s = 30
         self.ymode = "auto"              # auto | ac | manual
         self.ymin, self.ymax = 0.0, 1.0
-        self.unit = ""
+        self.unit = "比值"
         self.nch = 3
         self.bind("<Configure>", lambda e: self.redraw())
 
@@ -433,7 +457,8 @@ class StripChart(tk.Canvas):
                 continue
             if self.ymode == "ac":
                 m = sum(v for _, v in pts) / len(pts)
-                pts = [(t, v - m) for t, v in pts]
+                scale = 1000.0 if self.unit == "pF" else 1.0
+                pts = [(t, (v - m) * scale) for t, v in pts]
             series.append((i, pts))
 
         if self.ymode == "manual":
@@ -475,7 +500,9 @@ class StripChart(tk.Canvas):
             self.create_text(x, y1 + 6, text="%.0f s" % (k - now), anchor="n",
                              font=("TkDefaultFont", 9), fill="#455a64")
             k += tstep
-        ylabel = {"ac": "Δ " + self.unit, "auto": self.unit, "manual": self.unit}[self.ymode]
+        ylabel = self.unit
+        if self.ymode == "ac":
+            ylabel = "Δ " + ("fF" if self.unit == "pF" else self.unit)
         self.create_text(x0, y0 - 6, text=ylabel, anchor="sw", font=("TkDefaultFont", 9, "bold"),
                          fill="#37474f")
 
@@ -524,13 +551,19 @@ class ChannelCard(ttk.Frame):
         port, conn = table.get(self.idx, ("?", "?"))
         self.lbl_name.config(text="ch%d" % self.idx)
         self.lbl_where.config(text="%s  ·  %s" % (port, conn))
+        self.clear_readout()
+
+    def clear_readout(self):
         self.hist.clear()
-        self.lbl_val.config(text="——", foreground="black"); self.lbl_unit.config(text=""); self.lbl_stat.config(text="")
+        self.lbl_val.config(text="——", foreground="black")
+        self.lbl_unit.config(text="")
+        self.lbl_stat.config(text="")
 
     def update(self, ratio, pf, is_open):
         if is_open:
+            self.hist.clear()
             self.lbl_val.config(text="open", foreground="#b0bec5")
-            self.lbl_unit.config(text="满量程，未接传感器")
+            self.lbl_unit.config(text="开路或满量程")
             self.lbl_stat.config(text="")
             return
         v = pf if pf is not None else ratio
@@ -572,6 +605,8 @@ class App(tk.Tk):
         self.rec_count = 0
         self.busy = False
         self.last_sample_t = None
+        self._display_cref_pf = None
+        self._reference_config = None
         self._build()
         self.after(60, self._pump)
         self.after(120, self._tick_chart)
@@ -688,6 +723,8 @@ class App(tk.Tk):
             c.grid(row=i // cols, column=i % cols, sticky="nsew", padx=2, pady=2)
             c.set_identity(self.mode)
             self.cards.append(c)
+        if self.chart.nch != self.nch and self.rec_file:
+            self._stop_rec()
         self.chart.nch = self.nch
         self.chart.visible = [True] * 6
         self.chart.clear()
@@ -719,9 +756,16 @@ class App(tk.Tk):
         self.st_state.config(text="执行: %s …" % name)
         self.worker.call(name, fn)
 
-    def _units(self):
-        cal = self.dev.cal if self.dev else None
-        return ("pF", True) if (cal and cal.cref_pf()) else ("比值", False)
+    def _clear_measurements(self):
+        self.chart.clear()
+        for card in self.cards:
+            card.clear_readout()
+
+    def _set_display_reference(self, cref_pf):
+        if cref_pf != self._display_cref_pf:
+            self._display_cref_pf = cref_pf
+            self.chart.unit = "比值" if cref_pf is None else "pF"
+            self._clear_measurements()
 
     # -- connection -------------------------------------------------------------------
     def _toggle_connect(self):
@@ -758,6 +802,10 @@ class App(tk.Tk):
             self.worker.stop()
             self.worker = None
         self.dev = None
+        self.events = queue.Queue()
+        self._reference_config = None
+        self._set_display_reference(None)
+        self.lbl_calinfo.config(text="")
         self.btn_conn.config(text="连接")
         self.btn_run.config(text="▶ 开始采集")
         self._set_enabled(False)
@@ -813,8 +861,6 @@ class App(tk.Tk):
                 self.chart.ymin, self.chart.ymax = float(self.var_ymin.get()), float(self.var_ymax.get())
             except ValueError:
                 messagebox.showwarning("纵轴", "手动范围请填数字")
-        unit, calib = self._units()
-        self.chart.unit = (unit + (" (fF)" if calib and self.chart.ymode == "ac" else "")) if unit else ""
         self.chart.redraw()
 
     def _on_card_toggle(self, idx, show):
@@ -866,8 +912,8 @@ class App(tk.Tk):
         d = tk.Toplevel(self); d.title("标定 Cref"); d.transient(self); d.grab_set()
         f = ttk.Frame(d, padding=12); f.pack()
         ttk.Label(f, justify="left", wraplength=420,
-                  text="在某一通道接一个已知电容，程序用它反推片内参考电容 Cref，之后所有通道直接显示 pF。\n"
-                       "不要用手册公式：这颗芯片实测 Cref ≈ 0.975·N + 9.91 pF，比手册多约 7 pF。").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+                  text="将已知值的标准电容接到任一测量通道。测得片内参考电容 Cref 后，"
+                       "各通道共用该参考值换算为 pF。").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
         ttk.Label(f, text="已知电容 (pF)").grid(row=1, column=0, sticky="w", pady=3)
         vk = tk.StringVar(value="100"); ttk.Entry(f, textvariable=vk, width=10).grid(row=1, column=1, sticky="w")
         ttk.Label(f, text="接在通道").grid(row=2, column=0, sticky="w", pady=3)
@@ -875,8 +921,7 @@ class App(tk.Tk):
                                                     values=[str(i) for i in range(self.nch)]).grid(row=2, column=1, sticky="w")
         vs = tk.BooleanVar(value=False)
         ttk.Checkbutton(f, text="扫描全部 31 档参考电容（约 2 分钟，做一次就够）", variable=vs).grid(row=3, column=0, columnspan=2, sticky="w", pady=3)
-        cal = self.dev.cal
-        cur = ("当前：Cref(N=%d) = %.3f pF" % (cal.refsel, cal.cref_pf()) if (cal and cal.cref_pf()) else "当前：未标定")
+        cur = self.lbl_calinfo.cget("text")
         ttk.Label(f, text=cur, foreground="#607d8b").grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 4))
 
         def go():
@@ -884,7 +929,9 @@ class App(tk.Tk):
                 known = float(vk.get()); ch = int(vc.get())
             except ValueError:
                 messagebox.showwarning("标定", "请填数字"); return
-            was = self.worker.streaming
+            if not math.isfinite(known) or known <= 0:
+                messagebox.showwarning("标定", "标准电容值必须为正数")
+                return
             self.worker.streaming = False
             self.btn_run.config(text="▶ 开始采集")
             dev, sweep = self.dev, vs.get()
@@ -901,14 +948,18 @@ class App(tk.Tk):
         ttk.Button(bb, text="取消", command=d.destroy).pack(side="right")
         ttk.Button(bb, text="开始标定", command=go).pack(side="right", padx=6)
 
-    def _refresh_calinfo(self):
-        cal = self.dev.cal if self.dev else None
-        if cal and cal.cref_pf():
-            st = ("  寄生 " + ", ".join("ch%d %.2f pF" % (k, v) for k, v in sorted(cal.stray.items()))) if cal.stray else ""
-            self.lbl_calinfo.config(text="标定：Cref(N=%d) = %.3f pF%s" % (cal.refsel, cal.cref_pf(), st))
+    def _refresh_calinfo(self, params=None):
+        cal = self.dev.active_calibration if self.dev else None
+        cref_pf = cal.cref_pf() if cal is not None else None
+        if cref_pf is not None:
+            source = "旧标定估算" if cal.estimated else "片内参考"
+            text = "%s Cref(N=%d) = %.3f pF" % (source, cal.refsel, cref_pf)
+        elif params and params.get("loaded") and not params.get("ref_internal"):
+            text = "外部参考 · 显示 C/Cref"
         else:
-            self.lbl_calinfo.config(text="未标定 —— 显示比值；用「标定…」得到 pF")
-        self._on_ymode()
+            text = "未标定 · 显示 C/Cref"
+        self.lbl_calinfo.config(text=text)
+        self._set_display_reference(cref_pf)
 
     # -- event pump -----------------------------------------------------------------
     def _pump(self):
@@ -950,8 +1001,7 @@ class App(tk.Tk):
             if name == "register_write":
                 self.worker.settle_samples = 2
                 self._refresh_calinfo()
-                self.chart.clear()
-                for c in self.cards: c.hist.clear()
+                self._clear_measurements()
                 self.worker.call("params",self.dev.params)
                 self._logline("配置已读回验证；开始新采集前请检查触发/INTN及标定。")
             return
@@ -971,9 +1021,7 @@ class App(tk.Tk):
             for ch, st in cal.stray.items():
                 self._logline("  ch%d 走线对地寄生 = %.3f pF（片外补偿已扣除）" % (ch, st))
             self._refresh_calinfo()
-            for c in self.cards:
-                c.hist.clear()
-            self.chart.clear()
+            self._clear_measurements()
             return
         if isinstance(res, str):
             self._logline(res)
@@ -999,6 +1047,11 @@ class App(tk.Tk):
                 self.var_mode.set(m)
                 self._rebuild_cards()
         loaded = p.get("loaded", True)
+        reference_config = (loaded, p.get("ref_internal"), p.get("refsel"))
+        if self._reference_config is not None and self._reference_config != reference_config:
+            self._clear_measurements()
+        self._reference_config = reference_config
+        self._refresh_calinfo(p)
         rate = F_OLF_HZ / (2 * p["conv_time"]) if p.get("conv_time") else 0
         self.st_cfg.config(text="固件 %s   C_REF_SEL=%s  C_AVRG=%s  CONV_TIME=%s (标称 %.1f Hz)  补偿 内%s 外%s"
                            % ("已载入" if loaded else "未载入", p.get("refsel", "?"), p.get("avrg", "?"),
@@ -1018,21 +1071,20 @@ class App(tk.Tk):
         if self.last_sample_t is not None:
             self.rate_hist.append(now - self.last_sample_t)
         self.last_sample_t = now
-        unit, calib = self._units()
+        self._set_display_reference(s.cref_pf)
         pf = s.pf
+        ratios = s.channels
         vals = []
         for i in range(self.nch):
             is_open = s.is_open(i)
-            v = None if is_open else ((pf[i] if calib else s.channels[i]))
-            if calib and self.chart.ymode == "ac" and v is not None:
-                v = v * 1000.0                     # fF for the delta view
-            vals.append(v)
+            reading = pf[i] if pf[i] is not None else ratios[i]
+            vals.append(None if is_open else reading)
             if i < len(self.cards):
-                self.cards[i].update(s.channels[i], pf[i] if calib else None, is_open)
+                self.cards[i].update(ratios[i], pf[i], is_open)
         self.chart.push(now, vals)
         if self.rec_writer:
             self.rec_writer.writerow(["%.6f" % s.host_t, s.t_ms] + [s.raw[i] for i in range(self.nch)]
-                                     + ["%.9f" % s.channels[i] for i in range(self.nch)]
+                                     + ["%.9f" % ratio for ratio in ratios]
                                      + [("%.6f" % pf[i]) if pf[i] is not None else "" for i in range(self.nch)]
                                      + ["%02X" % v for v in s.status] + ["|".join(s.errors)])
             self.rec_count += 1

@@ -55,9 +55,9 @@ def chan_label(dev, i):
     return "ch%d %-7s %-5s" % (i, port, conn)
 
 
-def fmt_sample(dev, s, show_pf=True):
+def fmt_sample(dev, s):
     out = []
-    pf = s.pf if show_pf else [None] * s.n_channels
+    pf = s.pf
     for i, r in enumerate(s.channels):
         if s.is_open(i):
             out.append("%s  --- open ---" % chan_label(dev, i))
@@ -71,12 +71,13 @@ def fmt_sample(dev, s, show_pf=True):
 
 
 def need_cal(dev):
-    if dev.cal is None or dev.cal.cref_pf() is None:
-        sys.stderr.write("no calibration yet - showing raw ratios.  Run\n"
+    cal = dev.active_calibration
+    if cal is None:
+        sys.stderr.write("no calibration for the active internal reference - showing raw ratios.  Run\n"
                          "  ./pcap.py calib <known pF> -c <channel>\n"
                          "with a known capacitor fitted to get picofarads.\n\n")
-        return False
-    return True
+    elif cal.estimated:
+        sys.stderr.write("pF values use an estimated calibration profile.\n")
 
 
 # ---------------------------------------------------------------- commands
@@ -103,21 +104,26 @@ def cmd_mode(a):
 
 def cmd_read(a):
     with open_dev(a) as dev:
-        cal_ok = need_cal(dev)
-        for _ in range(a.count):
-            print(fmt_sample(dev, dev.read(), cal_ok))
+        for index in range(a.count):
+            sample = dev.read()
+            if index == 0:
+                need_cal(dev)
+            print(fmt_sample(dev, sample))
             if a.count > 1:
                 print()
 
 
 def cmd_stream(a):
     with open_dev(a) as dev:
-        cal_ok = need_cal(dev)
-        hdr = "%-10s" % "t/s" + "".join("%14s" % ("ch%d/pF" % i if cal_ok else "ch%d" % i)
-                                        for i in range(3 if dev.mode() == "f" else 6))
-        print(hdr)
         t0 = None
+        previous_scale = None
         for s in dev.stream(a.number):
+            cal_ok = s.cref_pf is not None
+            if t0 is None or s.cref_pf != previous_scale:
+                need_cal(dev)
+                print("%-10s" % "t/s" + "".join("%14s" % ("ch%d/pF" % i if cal_ok else "ch%d" % i)
+                                               for i in range(s.n_channels)))
+                previous_scale = s.cref_pf
             if t0 is None:
                 t0 = s.t_ms
             vals = s.pf if cal_ok else s.channels
@@ -136,9 +142,10 @@ SETTLE_SAMPLES = 2
 
 def cmd_log(a):
     with open_dev(a) as dev:
-        cal_ok = need_cal(dev)
+        dev.params()
         nch = 3 if dev.mode() == "f" else 6
         acc = [[] for _ in range(nch)]
+        scales = set()
         # The first conversions after a restart are not settled (the very first
         # often reads full scale), exactly as PCap04.collect() allows for.  They
         # are still written to the CSV - the file is the raw record - but they
@@ -159,6 +166,8 @@ def cmd_log(a):
             t_report = time.time()
             try:
                 for s in dev.stream(n_target):
+                    if n == 0:
+                        need_cal(dev)
                     pf = s.pf
                     w.writerow(["%.6f" % s.host_t, s.t_ms]
                                + [s.raw[i] for i in range(nch)]
@@ -168,6 +177,7 @@ def cmd_log(a):
                                + ["%02X" % v for v in s.status]
                                + ["|".join(s.errors)])
                     if n >= settle:
+                        scales.add(s.cref_pf)
                         for i in range(nch):
                             if not s.is_open(i):
                                 acc[i].append(s.channels[i])
@@ -175,12 +185,12 @@ def cmd_log(a):
                     if time.time() - t_report > 2.0:
                         t_report = time.time()
                         sys.stdout.write("\r  %d samples  " % n)
+                        scale = next(iter(scales)) if len(scales) == 1 else None
                         for i in range(nch):
                             if len(acc[i]) > 2:
                                 m, sd = statistics.mean(acc[i]), statistics.stdev(acc[i])
-                                scale = dev.cal.cref_pf() if cal_ok else 1.0
                                 sys.stdout.write("ch%d %.4f%s +/-%.1f ppm  "
-                                                 % (i, m * scale, " pF" if cal_ok else "",
+                                                 % (i, m * (scale or 1.0), " pF" if scale else "",
                                                     sd / m * 1e6))
                         sys.stdout.flush()
                     if t_end and time.time() > t_end:
@@ -191,16 +201,16 @@ def cmd_log(a):
         if n > settle:
             print("  statistics below exclude the first %d (unsettled) sample%s; "
                   "the CSV has every one" % (settle, "" if settle == 1 else "s"))
+        scale = next(iter(scales)) if len(scales) == 1 else None
         for i in range(nch):
             v = acc[i]
             if len(v) < 3:
                 continue
             m, sd = statistics.mean(v), statistics.stdev(v)
-            scale = dev.cal.cref_pf() if cal_ok else 1.0
             drift = v[-1] - v[0]
             print("  %s  mean %.6f%s  sd %.3g (%.1f ppm)  drift %+.3g  n=%d"
-                  % (chan_label(dev, i), m * scale, " pF" if cal_ok else "",
-                     sd * scale, sd / m * 1e6, drift * scale, len(v)))
+                  % (chan_label(dev, i), m * (scale or 1.0), " pF" if scale else "",
+                     sd * (scale or 1.0), sd / m * 1e6, drift * (scale or 1.0), len(v)))
 
 
 def cmd_calib(a):

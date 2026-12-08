@@ -31,7 +31,7 @@ with PCap04() as d:
     d.load('f')                     # or d.mode('g') to switch at runtime
     d.speed('precise')
     for s in d.stream(100):
-        print(s.pf)                 # [ch0, ch1, ch2] in picofarads
+        print(s.pf)                 # [ch0, ch1, ch2] in pF when calibrated
         if s.errors:
             print(s.errors)
 ```
@@ -64,15 +64,29 @@ is needed; a second open fails with `serial.SerialException`.
 
 ## Calibration
 
-The chip reports `C / Cref`. One known capacitor turns that into picofarads:
+With the internal reference and the three-pair floating mode, `ch0`, `ch1`, and
+`ch2` use J2/J3, J4/J5, and J6/J7 respectively. Leave `CTEST1` unpopulated when
+a probe is connected to J6/J7. It is a 100 pF test load across that pair.
+
+Disconnect the probe on one channel and temporarily attach a known capacitor
+across that input pair. Enter its value and channel in the GUI calibration
+dialog, or use the CLI. The commands below assume a 100 pF capacitor across J6/J7.
 
 ```bash
 python3 pcap.py calib 100 -c 2            # 100 pF on channel 2
 python3 pcap.py calib 100 -c 2 --sweep    # characterise all 31 reference codes
 ```
 
-Stored in `pcap04_calibration.json` (gitignored — it is specific to your board)
-and loaded automatically afterwards.
+The result gives one shared scale for all three pairs at the measured reference
+setting. The tools load the board's local, gitignored `pcap04_calibration.json`
+automatically. A calibration file that records a USB serial number applies
+only when connected through that board's USB port. An external reference or an
+internal setting without a matching calibration leaves readings in `C / Cref`.
+The GUI labels pF readings based on a local calibration marked as estimated.
+
+Remove the known capacitor and reconnect the probe before taking data. To check
+each input independently, move the same known capacitor across the three pairs
+and compare the readings.
 
 ## Full configuration editor
 

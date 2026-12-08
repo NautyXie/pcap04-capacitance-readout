@@ -35,11 +35,13 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import re
 from pcap_registers import RegisterAccess
 import statistics
 import sys
+import tempfile
 import time
 
 if os.name == "nt":
@@ -101,14 +103,14 @@ class PCapError(RuntimeError):
 class Sample:
     """One conversion: raw result registers plus the decoded status."""
 
-    __slots__ = ("t_ms", "host_t", "raw", "status", "_cal", "_mode")
+    __slots__ = ("t_ms", "host_t", "raw", "status", "cref_pf", "_mode")
 
     def __init__(self, t_ms, raw, status, cal=None, mode="f"):
         self.t_ms = t_ms
         self.host_t = time.time()
         self.raw = list(raw)                 # 8 x uint32
         self.status = tuple(status)          # (s0, s1, s2)
-        self._cal = cal
+        self.cref_pf = cal.cref_pf() if cal is not None else None
         self._mode = mode
 
     # -- raw ratios -----------------------------------------------------
@@ -137,9 +139,10 @@ class Sample:
     @property
     def pf(self):
         """Channel capacitances in pF, or None where no calibration exists."""
-        if self._cal is None:
+        if self.cref_pf is None:
             return [None] * self.n_channels
-        return [self._cal.to_pf(i, r) for i, r in enumerate(self.channels)]
+        return [None if self.is_open(i) else ratio * self.cref_pf
+                for i, ratio in enumerate(self.channels)]
 
     # -- status ---------------------------------------------------------
     @property
@@ -210,11 +213,14 @@ class Calibration:
     DEFAULT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "pcap04_calibration.json")
 
-    def __init__(self, cref=None, stray=None, refsel=31, note=""):
+    def __init__(self, cref=None, stray=None, refsel=31, note="", estimated=False,
+                 board_serial=None):
         self.cref = dict(cref or {})        # {refsel(int): pF}
         self.stray = dict(stray or {})      # {channel(int): pF}
         self.refsel = refsel
         self.note = note
+        self.estimated = estimated
+        self.board_serial = board_serial
 
     # -- use ------------------------------------------------------------
     def cref_pf(self, refsel=None):
@@ -228,12 +234,15 @@ class Calibration:
     # -- persistence ----------------------------------------------------
     def save(self, path=None):
         path = path or self.DEFAULT_PATH
-        with open(path, "w") as f:
-            json.dump({"cref_pf_by_refsel": {str(k): v for k, v in self.cref.items()},
-                       "stray_pf_by_channel": {str(k): v for k, v in self.stray.items()},
-                       "refsel": self.refsel,
-                       "note": self.note,
-                       "saved": time.strftime("%Y-%m-%d %H:%M:%S")}, f, indent=2)
+        data = {"cref_pf_by_refsel": {str(k): v for k, v in self.cref.items()},
+                "stray_pf_by_channel": {str(k): v for k, v in self.stray.items()},
+                "refsel": self.refsel, "note": self.note, "estimated": self.estimated,
+                "board_serial": self.board_serial, "saved": time.strftime("%Y-%m-%d %H:%M:%S")}
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(path))) as directory:
+            temporary = os.path.join(directory, "calibration.json")
+            with open(temporary, "w") as f:
+                json.dump(data, f, indent=2, allow_nan=False)
+            os.replace(temporary, path)
         return path
 
     @classmethod
@@ -246,7 +255,8 @@ class Calibration:
         return cls(cref={int(k): v for k, v in d.get("cref_pf_by_refsel", {}).items()},
                    stray={int(k): v for k, v in d.get("stray_pf_by_channel", {}).items()},
                    refsel=d.get("refsel", 31),
-                   note=d.get("note", ""))
+                   note=d.get("note", ""), estimated=d.get("estimated", False),
+                   board_serial=d.get("board_serial"))
 
     def __repr__(self):
         return "<Calibration refsel=%s Cref=%s pF stray=%s>" % (
@@ -268,6 +278,8 @@ class PCap04(RegisterAccess):
             raise PCapError("pyserial is missing:  pip3 install pyserial")
         self.port_name = port or self._find_port()
         self.via_usb = any(d == self.port_name and b for d, b in self._list_candidates())
+        self.board_serial = next((p.serial_number for p in list_ports.comports()
+                                  if p.device == self.port_name), None) if self.via_usb else None
         # Two processes CAN both open /dev/cu.* on macOS.  Neither gets an
         # error; they just interleave bytes, the console appears to answer
         # nothing, and opening takes tens of seconds - which looks exactly
@@ -285,12 +297,15 @@ class PCap04(RegisterAccess):
         self.ser.reset_input_buffer()
         self._mode = "f"
         self._loaded = False
+        self._ref_internal = None
         if calibration == "auto":
             self.cal = Calibration.load()
         elif isinstance(calibration, Calibration) or calibration is None:
             self.cal = calibration
         else:
             self.cal = Calibration.load(calibration)
+        if self.cal and self.cal.board_serial and self.cal.board_serial != self.board_serial:
+            self.cal = None
         if self.open_seconds > 2.0:
             if self.via_usb:
                 sys.stderr.write(
@@ -431,6 +446,7 @@ class PCap04(RegisterAccess):
         # its own flag too (3.3.0+), but clear ours so a stale cache can never
         # let the next read through on a blank chip.
         self._loaded = False
+        self._ref_internal = None
         self._last_raw = None
         return out
 
@@ -459,6 +475,7 @@ class PCap04(RegisterAccess):
         self._mode = mode
         self._loaded = True
         self._register_stopped = False
+        self._set_reference(True, 31)
         return out
 
     def mode(self, m=None):
@@ -471,7 +488,10 @@ class PCap04(RegisterAccess):
         if not self._loaded:
             return self.load(m)
         out = self.cmd("mode %s" % m)
+        if "FAIL" in out or "ERR" in out:
+            raise PCapError("mode switch failed:\n" + out)
         self._mode = m
+        self._set_reference(True, 31)
         return out
 
     @staticmethod
@@ -502,9 +522,22 @@ class PCap04(RegisterAccess):
 
     def set_refsel(self, n):
         out = self.cmd("refsel %d" % n)
-        if self.cal:
-            self.cal.refsel = int(n)
+        match = re.search(r"C_REF_SEL\s*=\s*(\d+)", out)
+        if not match:
+            raise PCapError("reference selection failed:\n" + out)
+        self._set_reference(self._ref_internal, int(match.group(1)))
         return out
+
+    def _set_reference(self, internal, refsel=None):
+        self._ref_internal = internal
+        if self.cal is not None and refsel is not None:
+            self.cal.refsel = refsel
+
+    @property
+    def active_calibration(self):
+        if self._ref_internal and self.cal is not None and self.cal.cref_pf() is not None:
+            return self.cal
+        return None
 
     def set_comp(self, internal=True, external=True):
         return self.cmd("comp %d" % ((1 if internal else 0) | (2 if external else 0)))
@@ -541,9 +574,13 @@ class PCap04(RegisterAccess):
         m = re.search(r"C_COMP_INT / C_COMP_EXT\s*:\s*(\d)\s*/\s*(\d)", out)
         if m:
             d["comp_int"], d["comp_ext"] = m.group(1) == "1", m.group(2) == "1"
+        m = re.search(r"C_REF_INT\s*:\s*([01])", out)
+        d["ref_internal"] = bool(m and m.group(1) == "1")
         d["watchdog_off"] = "watchdog off" in out
         d["loaded"] = ("NOT loaded" not in out) and ("SRAM : loaded" in out)
         self._loaded = d["loaded"]
+        self._set_reference(d["loaded"] and d["ref_internal"] and "refsel" in d,
+                            d.get("refsel") if d["loaded"] else None)
         # Only adopt the chip's mode when there IS firmware behind it; a blank
         # chip reads cfg 0x04 = 0, which would silently flip us to grounded.
         if "mode" in d and d.get("loaded"):
@@ -599,12 +636,15 @@ class PCap04(RegisterAccess):
           contents, so a dead chip hands back the previous measurement looking
           entirely plausible.  RUNBIT is the chip's own answer, so trust that.
         """
+        if self._ref_internal is None:
+            self.params()
         last = getattr(self, "_last_raw", None)
         for _ in range(max(1, tries)):
             raw, st = self._parse_resd(self.cmd("resd"))
-            s = Sample(0, raw, st, self.cal, self._mode)
+            s = Sample(0, raw, st, self.active_calibration, self._mode)
             if not s.runbit and not allow_stale:
                 self._loaded = False
+                self._ref_internal = None
                 raise PCapError(
                     "the PCAP04 has been reset - RUNBIT is clear and its config "
                     "registers are zeroed.\n  The result registers still hold the "
@@ -648,15 +688,19 @@ class PCap04(RegisterAccess):
                     if line.startswith("#"):
                         if self.verbose:
                             print(line)
+                        if "reloading firmware" in line:
+                            self._set_reference(False)
                         if "stopping" in line or "frames" in line:
                             return
                         continue
+                    if "conversions are running" in line:
+                        self._set_reference(True, 31)
                     m = self._D_RE.match(line)
                     if not m:
                         continue
                     raw = [int(x, 16) for x in m.group(2).split()]
                     st = tuple(int(m.group(i), 16) for i in (3, 4, 5))
-                    yield Sample(int(m.group(1)), raw, st, self.cal, self._mode)
+                    yield Sample(int(m.group(1)), raw, st, self.active_calibration, self._mode)
                     count += 1
                     if n and count >= n:
                         return
@@ -701,6 +745,16 @@ class PCap04(RegisterAccess):
                 "rate_hz": (len(v) - 1) / span if span > 0 else float("nan")}
 
     # -- calibration --------------------------------------------------------
+    def _calibration_ratio(self, channel, n, ports):
+        samples = self.collect(n)
+        if len(samples) != n or any(
+            not s.runbit or s.is_open(channel) or s.channels[channel] <= 0
+            or s.status[1] & 0x0F or s.status[2] & (0x40 | ports)
+            for s in samples
+        ):
+            raise PCapError("Invalid calibration samples on ch%d; check the known capacitor and port status" % channel)
+        return statistics.mean(s.channels[channel] for s in samples)
+
     def calibrate(self, known_pf, channel=2, refsel=None, n=16, sweep=False,
                   measure_stray=True):
         """Calibrate against a capacitor of known value on one channel.
@@ -716,28 +770,46 @@ class PCap04(RegisterAccess):
         compensation off, giving the trace-to-ground capacitance.  Floating
         mode only - C_COMP_EXT is not legal when grounded.
         """
-        if self._mode != "f" and measure_stray:
-            measure_stray = False
-        codes = list(range(1, 32)) if sweep else [refsel if refsel is not None
-                                                  else self.params().get("refsel", 31)]
-        cal = self.cal or Calibration()
+        if not math.isfinite(known_pf) or known_pf <= 0 or n < 2:
+            raise ValueError("Calibrate with a positive finite capacitance and at least two samples")
+        params = self.params()
+        if not params["loaded"] or not params["ref_internal"] or "refsel" not in params:
+            raise PCapError("Load a mode with the internal reference enabled before calibrating")
+        floating = self._mode == "f"
+        if not 0 <= channel < (3 if floating else 6):
+            raise ValueError("Calibration channel is outside the current measurement mode")
+        ports = (3 << (2 * channel)) if floating else (1 << channel)
+        if params.get("port_en", 0) & ports != ports:
+            raise PCapError("Enable both required input ports (or the single grounded port) before calibrating")
+        original_refsel = params["refsel"]
+        original_comp = params["comp_int"], params["comp_ext"]
+        code = original_refsel if refsel is None else refsel
+        if not 0 <= code <= 31:
+            raise ValueError("Calibration reference selection must be in 0..31")
+        codes = list(range(1, 32)) if sweep else [code]
+        previous = self.cal if self.cal and not self.cal.estimated else Calibration()
+        cal = Calibration(previous.cref, previous.stray, board_serial=self.board_serial)
 
-        for code in codes:
-            self.set_refsel(code)
-            self.set_comp(internal=True, external=(self._mode == "f"))
-            s = self.collect(n)
-            ratio = statistics.mean([x.channels[channel] for x in s])
-            if ratio <= 0:
-                continue
-            cal.cref[int(code)] = known_pf / ratio
+        try:
+            self.set_comp(internal=True, external=floating)
+            for code in codes:
+                self.set_refsel(code)
+                ratio = self._calibration_ratio(channel, n, ports)
+                cal.cref[code] = known_pf / ratio
 
-        if measure_stray:
-            self.set_comp(internal=True, external=True)
-            on = statistics.mean([x.channels[channel] for x in self.collect(n)])
-            self.set_comp(internal=True, external=False)
-            off = statistics.mean([x.channels[channel] for x in self.collect(n)])
-            self.set_comp(internal=True, external=True)
-            cal.stray[int(channel)] = known_pf * (off / on - 1.0)
+            if measure_stray and floating:
+                self.set_comp(internal=True, external=False)
+                off = self._calibration_ratio(channel, n, ports)
+                cal.stray[channel] = known_pf * (off / ratio - 1.0)
+                self.set_comp(internal=True, external=True)
+        except (PCapError, OSError) as error:
+            try:
+                self.set_refsel(original_refsel)
+                self.set_comp(*original_comp)
+            except (PCapError, OSError) as restore_error:
+                raise PCapError("Calibration failed (%s); configuration restore failed (%s)"
+                                % (error, restore_error)) from restore_error
+            raise
 
         cal.refsel = int(codes[-1])
         cal.note = ("channel %d against %.4f pF, %s mode"
