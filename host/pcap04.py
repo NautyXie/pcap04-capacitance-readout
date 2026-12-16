@@ -135,13 +135,26 @@ class Sample:
     def is_open(self, i):
         return self.raw[i] >= SATURATED
 
+    def channel_error(self, i):
+        """Return a fault specific to this input or common to all inputs."""
+        if not self.runbit:
+            return "RUNBIT_CLEAR"
+        ports = self.status[2]
+        if ports & 0x40:
+            return "INTREF"
+        pins = (2 * i, 2 * i + 1) if self._mode == "f" else (i,)
+        return "/".join("PC%d" % pin for pin in pins if ports & (1 << pin))
+
+    def valid_channel(self, i):
+        return not self.is_open(i) and not self.channel_error(i)
+
     # -- calibrated -----------------------------------------------------
     @property
     def pf(self):
         """Channel capacitances in pF, or None where no calibration exists."""
         if self.cref_pf is None:
             return [None] * self.n_channels
-        return [None if self.is_open(i) else ratio * self.cref_pf
+        return [ratio * self.cref_pf if self.valid_channel(i) else None
                 for i, ratio in enumerate(self.channels)]
 
     # -- status ---------------------------------------------------------
@@ -175,6 +188,7 @@ class Sample:
         if s1 & 0x08: out.append("RDC_ERR")
         if s1 & 0x04: out.append("MUP_ERR")
         if s1 & 0x02: out.append("ERR_OVFL")
+        if s1 & 0x01: out.append("COMB_ERR")
         if s2 & 0x40: out.append("PORT_ERR_INTREF")
         for i in range(6):
             if s2 & (1 << i):
@@ -277,15 +291,18 @@ class PCap04(RegisterAccess):
         if serial is None:
             raise PCapError("pyserial is missing:  pip3 install pyserial")
         self.port_name = port or self._find_port()
-        self.via_usb = any(d == self.port_name and b for d, b in self._list_candidates())
-        self.board_serial = next((p.serial_number for p in list_ports.comports()
-                                  if p.device == self.port_name), None) if self.via_usb else None
+        # Linux /dev/serial/by-id links must use the same identity and lock as ttyACM*.
+        device = os.path.realpath(self.port_name) if os.name == "posix" else self.port_name
+        board = next((p for p in list_ports.comports()
+                      if p.device == device and (p.vid, p.pid) == (BOARD_VID, BOARD_PID)), None)
+        self.via_usb = board is not None
+        self.board_serial = board.serial_number if board else None
         # Two processes CAN both open /dev/cu.* on macOS.  Neither gets an
         # error; they just interleave bytes, the console appears to answer
         # nothing, and opening takes tens of seconds - which looks exactly
         # like the USB hub wedging after a DFU re-enumeration.  Take an
         # advisory lock so the second one says what is really wrong.
-        self._lock = self._take_lock(self.port_name)
+        self._lock = self._take_lock(device)
         t0 = time.time()
         try:
             self.ser = serial.Serial(self.port_name, baud, timeout=0.05)
@@ -330,7 +347,7 @@ class PCap04(RegisterAccess):
         if fcntl is None:
             return None
         path = os.path.join("/tmp", "pcap04" + port.replace("/", "_") + ".lock")
-        fh = open(path, "w")
+        fh = open(path, "a+")
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -340,6 +357,7 @@ class PCap04(RegisterAccess):
                 "  Two readers on one serial port do not error - they interleave\n"
                 "  bytes and the console goes silent.  Close the other one\n"
                 "  (pkill -f pcap.py) and retry." % port)
+        fh.truncate(0)
         fh.write(str(os.getpid()))
         fh.flush()
         return fh
@@ -726,8 +744,8 @@ class PCap04(RegisterAccess):
         """mean / sd / peak-to-peak of one channel's ratio, plus the measured
         sample rate.  Raises if every value is identical, which always means
         duplicate samples rather than a noiseless measurement."""
-        if any(s.is_open(channel) for s in samples):
-            raise PCapError("channel %d reads full scale - nothing connected"
+        if any(not s.valid_channel(channel) for s in samples):
+            raise PCapError("channel %d has open or invalid samples"
                             % channel)
         v = [s.channels[channel] for s in samples]
         if len(v) < 2:

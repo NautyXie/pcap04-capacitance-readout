@@ -59,7 +59,9 @@ def fmt_sample(dev, s):
     out = []
     pf = s.pf
     for i, r in enumerate(s.channels):
-        if s.is_open(i):
+        if s.channel_error(i):
+            out.append("%s  invalid (%s)" % (chan_label(dev, i), s.channel_error(i)))
+        elif s.is_open(i):
             out.append("%s  --- open ---" % chan_label(dev, i))
         elif pf[i] is not None:
             out.append("%s  %10.4f pF   (ratio %.6f)" % (chan_label(dev, i), pf[i], r))
@@ -129,8 +131,10 @@ def cmd_stream(a):
             vals = s.pf if cal_ok else s.channels
             row = "%-10.3f" % ((s.t_ms - t0) / 1000.0)
             for i, v in enumerate(vals):
-                row += "%14s" % ("open" if s.is_open(i)
-                                 else ("%.4f" % v if v is not None else "?"))
+                fault = s.channel_error(i)
+                if not fault and s.is_open(i):
+                    fault = "open"
+                row += "%14s" % (fault or "%.4f" % v)
             if s.errors:
                 row += "   !! " + ",".join(s.errors)
             print(row)
@@ -179,7 +183,7 @@ def cmd_log(a):
                     if n >= settle:
                         scales.add(s.cref_pf)
                         for i in range(nch):
-                            if not s.is_open(i):
+                            if s.valid_channel(i):
                                 acc[i].append(s.channels[i])
                     n += 1
                     if time.time() - t_report > 2.0:
@@ -191,7 +195,7 @@ def cmd_log(a):
                                 m, sd = statistics.mean(acc[i]), statistics.stdev(acc[i])
                                 sys.stdout.write("ch%d %.4f%s +/-%.1f ppm  "
                                                  % (i, m * (scale or 1.0), " pF" if scale else "",
-                                                    sd / m * 1e6))
+                                                    sd / m * 1e6 if m else math.nan))
                         sys.stdout.flush()
                     if t_end and time.time() > t_end:
                         break
@@ -210,7 +214,8 @@ def cmd_log(a):
             drift = v[-1] - v[0]
             print("  %s  mean %.6f%s  sd %.3g (%.1f ppm)  drift %+.3g  n=%d"
                   % (chan_label(dev, i), m * (scale or 1.0), " pF" if scale else "",
-                     sd * (scale or 1.0), sd / m * 1e6, drift * (scale or 1.0), len(v)))
+                     sd * (scale or 1.0), sd / m * 1e6 if m else math.nan,
+                     drift * (scale or 1.0), len(v)))
 
 
 def cmd_calib(a):
@@ -254,7 +259,7 @@ def cmd_speed(a):
                 st = dev.stats(s, i)
             except PCapError as e:
                 print("  %s  %s" % (chan_label(dev, i), e)); continue
-            scale = dev.cal.cref_pf() if (dev.cal and dev.cal.cref_pf()) else None
+            scale = s[0].cref_pf
             noise = ("%.2f fF" % (st["sd"] * scale * 1000)) if scale else "-"
             print("  %s  rate %5.2f Hz   sd %8.1f ppm   noise %s"
                   % (chan_label(dev, i), st["rate_hz"], st["ppm"], noise))

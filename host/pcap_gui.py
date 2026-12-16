@@ -377,10 +377,14 @@ class Worker(threading.Thread):
                         self.events.put(("sample", sample))
                 except StopIteration:
                     gen = None
+                    self.streaming = False
+                    self._announced = False
+                    self.events.put(("error", "stream", "采集板已停止输出数据，请检查连接和板卡状态"))
                 except Exception as e:                      # noqa: BLE001
                     self.events.put(("error", "stream", str(e)))
                     gen = None
                     self.streaming = False
+                    self._announced = False
             elif gen is not None:
                 try:
                     gen.close()
@@ -559,11 +563,12 @@ class ChannelCard(ttk.Frame):
         self.lbl_unit.config(text="")
         self.lbl_stat.config(text="")
 
-    def update(self, ratio, pf, is_open):
-        if is_open:
+    def update(self, ratio, pf, is_open, fault=""):
+        if fault or is_open:
             self.hist.clear()
-            self.lbl_val.config(text="open", foreground="#b0bec5")
-            self.lbl_unit.config(text="开路或满量程")
+            self.lbl_val.config(text="异常" if fault else "open",
+                                foreground="#c62828" if fault else "#b0bec5")
+            self.lbl_unit.config(text=fault or "开路或满量程")
             self.lbl_stat.config(text="")
             return
         v = pf if pf is not None else ratio
@@ -737,8 +742,8 @@ class App(tk.Tk):
     # -- helpers --------------------------------------------------------------------
     @staticmethod
     def _scan_ports():
-        import glob
-        return sorted(glob.glob("/dev/cu.usbmodem*") + glob.glob("/dev/ttyACM*") + glob.glob("COM[0-9]*"))
+        from pcap04 import PCap04
+        return [device for device, _ in PCap04._list_candidates()]
 
     def _logline(self, txt, err=False):
         self.log.config(state="normal")
@@ -979,6 +984,8 @@ class App(tk.Tk):
                     self._logline("%s 失败: %s" % (ev[1], ev[2]), err=True)
                     self.st_state.config(text="已连接 %s" % (self.dev.port_name if self.dev else ""))
                     if ev[1] == "stream":
+                        self._stop_rec()
+                        self._clear_measurements()
                         self.btn_run.config(text="▶ 开始采集")
                 elif kind == "started":
                     self._logline("采集开始")
@@ -1078,9 +1085,10 @@ class App(tk.Tk):
         for i in range(self.nch):
             is_open = s.is_open(i)
             reading = pf[i] if pf[i] is not None else ratios[i]
-            vals.append(None if is_open else reading)
+            fault = s.channel_error(i)
+            vals.append(None if is_open or fault else reading)
             if i < len(self.cards):
-                self.cards[i].update(ratios[i], pf[i], is_open)
+                self.cards[i].update(ratios[i], pf[i], is_open, fault)
         self.chart.push(now, vals)
         if self.rec_writer:
             self.rec_writer.writerow(["%.6f" % s.host_t, s.t_ms] + [s.raw[i] for i in range(self.nch)]

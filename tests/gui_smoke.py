@@ -40,6 +40,11 @@ try:
     app.dev._true_caps = lambda: [55.0, None, 110.0]
     until(lambda: app.cards[1].lbl_val.cget('text') == 'open')
     assert list(csv.reader(io.StringIO(recorded.getvalue())))[-1][9] == ''
+    faulty = app.dev._sample()
+    faulty.status = (1, 0x82, 0x30)
+    app._on_sample(faulty)
+    assert app.cards[2].lbl_unit.cget('text') == 'PC4/PC5'
+    assert list(csv.reader(io.StringIO(recorded.getvalue())))[-1][10] == ''
     app.rec_writer = None
 
     app._dlg_settings()

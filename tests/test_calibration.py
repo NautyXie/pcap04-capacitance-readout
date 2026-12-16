@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 from pcap04 import Calibration, PCap04, PCapError, Q527, Sample
@@ -35,6 +35,34 @@ class CalibrationTests(unittest.TestCase):
         sample = self.sample(self.board, [1.25, 16, 2.5])
         self.assertEqual(sample.pf, [50.0, None, 100.0])
         self.assertEqual(sample.channels[1], 16)
+
+    def test_port_fault_affects_only_its_pair(self):
+        self.board.params()
+        sample = self.sample(self.board, [1, 2, 3])
+        sample.status = (1, 0x82, 0x30)
+        self.assertEqual(sample.channel_error(2), "PC4/PC5")
+        self.assertEqual(sample.pf, [40.0, 80.0, None])
+        self.assertEqual(sample.channels[2], 3)
+        sample.status = (1, 0x80, 0x40)
+        self.assertEqual(sample.pf, [None] * 3)
+        sample.status = (0, 0x80, 0)
+        self.assertEqual(sample.pf, [None] * 3)
+
+    @unittest.skipUnless(sys.platform.startswith(("linux", "darwin")), "POSIX serial links")
+    def test_serial_alias_uses_board_identity_and_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            device = Path(directory).resolve() / "ttyACM0"
+            device.touch()
+            alias = device.with_name("by-id")
+            alias.symlink_to(device)
+            port = Mock(device=str(device), vid=0x1209, pid=1, serial_number="test-board")
+            profile = Calibration({31: 40.15}, board_serial="test-board")
+            with patch("pcap04.list_ports") as ports, patch("pcap04.serial"), \
+                    patch.object(PCap04, "_take_lock", return_value=None) as lock:
+                ports.comports.return_value = [port]
+                with PCap04(str(alias), calibration=profile) as board:
+                    self.assertIs(board.cal, profile)
+                    lock.assert_called_once_with(str(device))
 
     def test_reference_readback_does_not_apply_wrong_scale(self):
         self.board.params()
